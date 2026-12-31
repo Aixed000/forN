@@ -1,0 +1,1435 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>bouquet_webgl3d_ascii.py</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      width: 100%;
+      min-height: 100%;
+      background: #000000;
+      color: #e6d8de;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      overflow-x: hidden;
+    }
+
+    body {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100dvh;
+      padding: 8px 12px 16px;
+      background: #000000;
+    }
+
+    .stage {
+      width: 100%;
+      max-width: 440px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+
+    .canvas-wrap {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 3 / 4.05;
+      touch-action: none;
+    }
+
+    canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    #glcanvas.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    #asciicanvas {
+      pointer-events: none;
+    }
+
+    .code-area {
+      width: 100%;
+      padding: 2px 6px 0;
+      overflow: hidden;
+    }
+
+    .watermark {
+      font-size: 10px;
+      color: rgba(238, 224, 230, 0.65);
+      margin-bottom: 3px;
+    }
+
+    .code-viewport {
+      width: 100%;
+      height: 98px;
+      overflow: hidden;
+      mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 92%, transparent 100%);
+      -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 92%, transparent 100%);
+    }
+
+    pre.code {
+      font-family: inherit;
+      font-size: clamp(7.8px, 2.15vw, 9.6px);
+      line-height: 1.48;
+      color: rgba(220, 208, 214, 0.56);
+      white-space: pre;
+    }
+
+    pre.code .ln {
+      color: rgba(158, 144, 152, 0.36);
+      display: inline-block;
+      width: 24px;
+      user-select: none;
+    }
+
+    .cursor {
+      display: inline-block;
+      width: 1.5px;
+      height: 1.05em;
+      background: rgba(255, 246, 248, 0.92);
+      vertical-align: -0.15em;
+      margin-left: 1px;
+      animation: blink 0.85s steps(1) infinite;
+    }
+
+    @keyframes blink {
+      0%, 49% { opacity: 1; }
+      50%, 100% { opacity: 0; }
+    }
+
+    .controls {
+      display: flex;
+      gap: 10px;
+      margin-top: 8px;
+    }
+
+    button.pill {
+      background: rgba(255, 232, 240, 0.08);
+      color: #f6dae4;
+      border: 1px solid rgba(255, 212, 226, 0.22);
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 11px;
+      font-family: inherit;
+      white-space: nowrap;
+      line-height: 1;
+      cursor: pointer;
+      transition: background 0.15s ease, transform 0.1s ease;
+    }
+
+    button.pill:hover {
+      background: rgba(255, 232, 240, 0.14);
+    }
+
+    button.pill:active {
+      transform: scale(0.96);
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <div class="canvas-wrap" id="tapArea">
+      <canvas id="glcanvas"></canvas>
+      <canvas id="asciicanvas"></canvas>
+    </div>
+
+    <div class="controls">
+      <button class="pill" id="replayBtn" type="button">↻ เล่นใหม่</button>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const CODE_LINES = [
+        [1, "GOLDEN_ANGLE = math.radians(137.508)"],
+        [2, "RAMP = '.,:;i1tfLCG08@#'"],
+        [3, ""],
+        [4, "def build_rose(stage='half', seed=1):"],
+        [5, "    # spiral phyllotaxis + curled lip + sepals"],
+        [6, "    petals = 24 if stage == 'half' else 12"],
+        [7, "    return velvet_mesh(petals, dewdrops=True)"],
+        [8, ""],
+        [9, "def camera_track(t):"],
+        [10, "    # start at stems -> pull up to flowers -> full"],
+        [11, "    eye = lerp(stem_cam, bloom_cam, ease(t))"],
+        [12, "    return look_at(eye, target(t))"],
+        [13, ""],
+        [14, "def wrap_paper_around(theta, v, wrap_p):"],
+        [15, "    if theta > wrap_p * TAU: discard  # wraps"],
+        [16, "    return pleated_blush_shader(N, L, V)"],
+      ];
+
+      const glCanvas = document.getElementById("glcanvas");
+      const asciiCanvas = document.getElementById("asciicanvas");
+      const actx = asciiCanvas.getContext("2d");
+      const tapArea = document.getElementById("tapArea");
+      const replayBtn = document.getElementById("replayBtn");
+
+      let mode = "ascii"; // "ascii" | "smooth"
+      glCanvas.classList.add("hidden");
+
+      const gl = glCanvas.getContext("webgl", {
+        antialias: true,
+        alpha: true,
+        premultipliedAlpha: false,
+        preserveDrawingBuffer: true,
+      });
+      if (!gl) return;
+
+      // ---- Shaders with Progressive Build Clipping (uReveal: 0->1 builds along mesh UV `aProg`!) ----
+      const VS = `
+        attribute vec3 aPos;
+        attribute vec3 aNorm;
+        attribute vec3 aCol;
+        attribute float aMat;  // 0=velvet petal, 1=foliage/stem, 2=paper, 3=satin bow, 4=pollen, 5=dewdrop
+        attribute float aProg; // 0..1 progressive build parameter along stem/paper/ribbon
+
+        uniform mat4 uProj;
+        uniform mat4 uView;
+        uniform mat4 uModel;
+
+        varying vec3 vNorm;
+        varying vec3 vWorldPos;
+        varying vec3 vCol;
+        varying float vMat;
+        varying float vProg;
+
+        void main() {
+          vec4 wp = uModel * vec4(aPos, 1.0);
+          vWorldPos = wp.xyz;
+          vNorm = normalize(mat3(uModel) * aNorm);
+          vCol = aCol;
+          vMat = aMat;
+          vProg = aProg;
+          gl_Position = uProj * uView * wp;
+        }
+      `;
+
+      const FS = `
+        precision mediump float;
+        varying vec3 vNorm;
+        varying vec3 vWorldPos;
+        varying vec3 vCol;
+        varying float vMat;
+        varying float vProg;
+
+        uniform vec3 uCamPos;
+        uniform vec3 uLight1;
+        uniform vec3 uLight2;
+        uniform float uReveal; // 0..1 progressive reveal threshold
+
+        void main() {
+          if (vProg > uReveal) discard;
+
+          vec3 N = normalize(vNorm);
+          vec3 V = normalize(uCamPos - vWorldPos);
+          if (dot(N, V) < 0.0) N = -N;
+
+          vec3 L1 = normalize(uLight1);
+          vec3 L2 = normalize(uLight2);
+          vec3 H1 = normalize(L1 + V);
+          vec3 H2 = normalize(L2 + V);
+
+          float diff1 = pow(max((dot(N, L1) + 0.14) / 1.14, 0.0), 1.18);
+          float diff2 = max((dot(N, L2) + 0.15) / 1.15, 0.0);
+          float fres = pow(1.0 - max(dot(N, V), 0.0), 2.2);
+
+          bool isPetal = (vMat < 0.5);
+          bool isPaper = (vMat > 1.5 && vMat < 2.5);
+          bool isSatin = (vMat > 2.5 && vMat < 3.5);
+          bool isDew   = (vMat > 4.5);
+
+          float specPow = isDew ? 128.0 : (isSatin ? 42.0 : (isPaper ? 14.0 : (isPetal ? 12.0 : 20.0)));
+          float specAmt = isDew ? 1.85  : (isSatin ? 0.62 : (isPaper ? 0.16 : (isPetal ? 0.14 : 0.18)));
+          float spec1 = pow(max(dot(N, H1), 0.0), specPow) * specAmt;
+          float spec2 = pow(max(dot(N, H2), 0.0), isDew ? 64.0 : 14.0) * (isDew ? 0.85 : 0.08);
+          float sss = pow(max(dot(V, -L1), 0.0), 2.2) * ((isPetal || isPaper) ? 0.28 : 0.04);
+
+          // Velvet grazing sheen (micro-fuzz rim on layered rose petals)
+          float velvetSheen = isPetal ? pow(1.0 - max(dot(N, V), 0.0), 1.65) * 0.24 : 0.0;
+
+          // Subtle luminous leading edge while progressively constructing!
+          float edgeGlow = smoothstep(uReveal - 0.06, uReveal, vProg) * step(uReveal, 0.995);
+
+          vec3 ambient = vCol * (isPaper ? vec3(0.24, 0.22, 0.24) : (isPetal ? vec3(0.32, 0.28, 0.30) : vec3(0.30, 0.30, 0.28)));
+          vec3 key = vCol * diff1 * (isPaper ? vec3(0.76, 0.72, 0.74) : (isPetal ? vec3(1.06, 1.00, 1.02) : vec3(1.00, 0.98, 0.92)));
+          vec3 fill = vCol * diff2 * (isPaper ? vec3(0.22, 0.20, 0.22) : vec3(0.32, 0.30, 0.32));
+          vec3 rimCol = isDew ? vec3(0.96, 0.98, 1.0) : mix(vCol, vec3(1.0, 0.90, 0.94), 0.38);
+          float rimAmt = isDew ? 0.90 : (isSatin ? 0.28 : (isPetal ? 0.22 : 0.12));
+
+          vec3 color = ambient + key + fill
+                     + vec3(1.0, 0.96, 0.94) * (spec1 + spec2) * (isDew ? 0.95 : 0.52)
+                     + rimCol * (fres * rimAmt + velvetSheen * 0.36)
+                     + vCol * sss * (isPaper ? 0.22 : 0.42)
+                     + vec3(1.0, 0.88, 0.92) * edgeGlow * 0.16;
+
+          if (isDew) {
+            color = mix(vCol * 0.60 + vec3(0.20, 0.24, 0.28), color, 0.86);
+          }
+
+          // Clean balanced exposure (no god-ray overlay)
+          color = color / (color + vec3(0.62)) * 1.38;
+          gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+        }
+      `;
+
+      function compileShader(type, src) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        return s;
+      }
+      const prog = gl.createProgram();
+      gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, VS));
+      gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, FS));
+      gl.linkProgram(prog);
+      gl.useProgram(prog);
+
+      const locPos  = gl.getAttribLocation(prog, "aPos");
+      const locNorm = gl.getAttribLocation(prog, "aNorm");
+      const locCol  = gl.getAttribLocation(prog, "aCol");
+      const locMat  = gl.getAttribLocation(prog, "aMat");
+      const locProg = gl.getAttribLocation(prog, "aProg");
+
+      const uProj   = gl.getUniformLocation(prog, "uProj");
+      const uView   = gl.getUniformLocation(prog, "uView");
+      const uModel  = gl.getUniformLocation(prog, "uModel");
+      const uCamPos = gl.getUniformLocation(prog, "uCamPos");
+      const uLight1 = gl.getUniformLocation(prog, "uLight1");
+      const uLight2 = gl.getUniformLocation(prog, "uLight2");
+      const uReveal = gl.getUniformLocation(prog, "uReveal");
+
+      // ---- Vector & Matrix Helpers ----
+      const vAdd = (a,b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]];
+      const vSub = (a,b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+      const vCross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+      const vDot = (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+      const vNorm = (a) => { const l = Math.hypot(a[0],a[1],a[2]) || 1; return [a[0]/l,a[1]/l,a[2]/l]; };
+      const mix = (a,b,t) => a + (b - a) * t;
+      const mix3 = (a,b,t) => [mix(a[0],b[0],t), mix(a[1],b[1],t), mix(a[2],b[2],t)];
+
+      function cubicBezier(p0, p1, p2, p3, t) {
+        const u = 1 - t;
+        return [
+          u*u*u*p0[0] + 3*u*u*t*p1[0] + 3*u*t*t*p2[0] + t*t*t*p3[0],
+          u*u*u*p0[1] + 3*u*u*t*p1[1] + 3*u*t*t*p2[1] + t*t*t*p3[1],
+          u*u*u*p0[2] + 3*u*u*t*p1[2] + 3*u*t*t*p2[2] + t*t*t*p3[2],
+        ];
+      }
+
+      function makeBasis(tangent) {
+        const t = vNorm(tangent);
+        const ref = Math.abs(t[0]) > 0.85 ? [0, 0, 1] : [1, 0, 0];
+        const u = vNorm(vCross(t, ref));
+        const v = vCross(u, t);
+        return { u, v, t };
+      }
+
+      function mat4Perspective(fov, aspect, near, far) {
+        const f = 1 / Math.tan(fov * 0.5), nf = 1 / (near - far);
+        return new Float32Array([f/aspect,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1, 0,0,(2*far*near)*nf,0]);
+      }
+      function mat4LookAt(eye, target, up) {
+        const z = vNorm(vSub(eye, target));
+        const x = vNorm(vCross(up, z));
+        const y = vCross(z, x);
+        return new Float32Array([
+          x[0], y[0], z[0], 0,
+          x[1], y[1], z[1], 0,
+          x[2], y[2], z[2], 0,
+          -vDot(x, eye), -vDot(y, eye), -vDot(z, eye), 1
+        ]);
+      }
+      function mat4FromTRS(tx, ty, tz, rx, ry, rz, sx, sy, sz) {
+        const cx = Math.cos(rx), sxx = Math.sin(rx);
+        const cy = Math.cos(ry), syy = Math.sin(ry);
+        const cz = Math.cos(rz), szz = Math.sin(rz);
+        return new Float32Array([
+          cy*cz*sx, (sxx*syy*cz+cx*szz)*sx, (-cx*syy*cz+sxx*szz)*sx, 0,
+          -cy*szz*sy, (-sxx*syy*szz+cx*cz)*sy, (cx*syy*szz+sxx*cz)*sy, 0,
+          syy*sz, -sxx*cy*sz, cx*cy*sz, 0,
+          tx, ty, tz, 1
+        ]);
+      }
+      const MAT_ID = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+
+      // ---- MeshBuilder with progressive `aProg` attribute ----
+      class MeshBuilder {
+        constructor() { this.pos=[]; this.norm=[]; this.col=[]; this.mat=[]; this.prog=[]; this.idx=[]; }
+        addGrid(nu, nv, evalFn) {
+          const base = this.pos.length / 3;
+          const pts=[], cols=[], mats=[], progs=[];
+          for (let j = 0; j <= nv; j++) {
+            const v = j / nv;
+            for (let i = 0; i <= nu; i++) {
+              const u = i / nu;
+              const res = evalFn(u, v);
+              pts.push(res.p);
+              cols.push(res.c);
+              mats.push(res.m);
+              progs.push(res.prog !== undefined ? res.prog : 0.0);
+            }
+          }
+          const stride = nu + 1;
+          for (let j = 0; j <= nv; j++) {
+            for (let i = 0; i <= nu; i++) {
+              const idx = j * stride + i;
+              const iL = Math.max(0, i-1), iR = Math.min(nu, i+1);
+              const jD = Math.max(0, j-1), jU = Math.min(nv, j+1);
+              const du = vSub(pts[j*stride+iR], pts[j*stride+iL]);
+              const dv = vSub(pts[jU*stride+i], pts[jD*stride+i]);
+              let n = vCross(du, dv);
+              if (Math.hypot(n[0],n[1],n[2]) < 1e-6) n = [0,1,0];
+              n = vNorm(n);
+              const p=pts[idx], c=cols[idx];
+              this.pos.push(p[0],p[1],p[2]);
+              this.norm.push(n[0],n[1],n[2]);
+              this.col.push(c[0],c[1],c[2]);
+              this.mat.push(mats[idx]);
+              this.prog.push(progs[idx]);
+            }
+          }
+          for (let j = 0; j < nv; j++) {
+            for (let i = 0; i < nu; i++) {
+              const a = base + j*stride + i;
+              this.idx.push(a, a+1, a+stride+1, a, a+stride+1, a+stride);
+            }
+          }
+        }
+        upload() {
+          const makeBuf = (arr, target) => {
+            const b = gl.createBuffer();
+            gl.bindBuffer(target, b);
+            gl.bufferData(target, target === gl.ELEMENT_ARRAY_BUFFER ? new Uint16Array(arr) : new Float32Array(arr), gl.STATIC_DRAW);
+            return b;
+          };
+          return {
+            pos: makeBuf(this.pos, gl.ARRAY_BUFFER),
+            norm: makeBuf(this.norm, gl.ARRAY_BUFFER),
+            col: makeBuf(this.col, gl.ARRAY_BUFFER),
+            mat: makeBuf(this.mat, gl.ARRAY_BUFFER),
+            prog: makeBuf(this.prog, gl.ARRAY_BUFFER),
+            idx: makeBuf(this.idx, gl.ELEMENT_ARRAY_BUFFER),
+            count: this.idx.length,
+          };
+        }
+      }
+
+      // ---- 1) Botanical Hybrid Tea Rose (half-bloomed / rosebud, tightly spiraled center,
+      //         layered velvety petals, curled outer edges, natural asymmetry, green sepals, tiny dewdrops) ----
+      function buildRoseMesh(cDeep, cMid, cRim, stage = "half", seed = 1.0) {
+        const mb = new MeshBuilder();
+        const GOLDEN = 2.399963229728653; // 137.508 deg spiral phyllotaxis
+        const isBud = stage === "bud";
+        const nPetals = isBud ? 12 : 24;
+
+        // Compact dark inner bud core so top-down view shows a dense spiral heart (ref 1000447058.jpg)
+        mb.addGrid(14, 6, (u, v) => {
+          const a = u * Math.PI * 2.0;
+          const r = 0.008 + Math.sin(v * Math.PI * 0.62) * (isBud ? 0.058 : 0.074);
+          const y = (isBud ? 0.29 : 0.27) - v * 0.34;
+          return {
+            p: [Math.cos(a) * r, y, Math.sin(a) * r],
+            c: [cDeep[0] * 0.52, cDeep[1] * 0.44, cDeep[2] * 0.52],
+            m: 0.0,
+            prog: v * 0.08,
+          };
+        });
+
+        // Deterministic organic noise helper for natural asymmetry
+        const jRand = (k) => {
+          const x = Math.sin((pSeed(k)) * 127.1 + seed * 311.7) * 43758.5453;
+          return x - Math.floor(x);
+        };
+        const pSeed = (k) => k * 1.6180339;
+
+        const dewAnchors = [];
+
+        // Layered velvety petals with golden-angle spiral phyllotaxis:
+        //  - Tightly spiraled center (inner petals wrap wide & lean inward over core)
+        //  - Bulbous urn base + gentle waist pinch (ref 1000447064.jpg)
+        //  - Curled outer lip with crisp central point/triangular whorl (ref 1000447058.jpg)
+        for (let p = 0; p < nPetals; p++) {
+          const frac = p / (nPetals - 1); // 0 = inner tight spiral, 1 = outer guard petals
+          const asym = (jRand(p + 1) - 0.5) * 2.0;
+          const asym2 = (jRand(p + 41) - 0.5) * 2.0;
+          const theta = p * GOLDEN + asym * 0.095;
+
+          // Inner petals wrap tightly around center (~125 deg); outer petals stay crisp & broad (~74 deg)
+          const arcScale = (isBud ? 1.98 : 2.16) - (isBud ? 0.42 : 0.88) * Math.pow(frac, 0.82);
+
+          // Stepped goblet silhouette (ref 1000447064.jpg)
+          const rBase = (isBud ? 0.026 : 0.032) + (isBud ? 0.092 : 0.148) * Math.pow(frac, 0.92) + asym2 * 0.008;
+          const yBase = -0.23 - 0.038 * frac + asym * 0.008;
+          const height = (isBud ? 0.52 : 0.54) - (isBud ? 0.05 : 0.075) * Math.pow(frac, 1.15);
+
+          const hJitter = 1.0 + asym * 0.045;
+          const twistOffset = asym2 * 0.075;
+
+          // Rosebud keeps lips tucked inward; half-bloomed rose flares outer guard lips cleanly
+          const flareStrength = isBud
+            ? (0.01 + 0.10 * Math.pow(frac, 1.5))
+            : (0.025 + 0.34 * Math.pow(frac, 1.12));
+          const bellyStrength = (isBud ? 0.068 : 0.058) + (isBud ? 0.088 : 0.125) * Math.pow(frac, 0.90);
+          const dropStrength = isBud
+            ? (0.01 + 0.035 * Math.pow(frac, 1.4))
+            : (0.015 + 0.155 * Math.pow(frac, 1.28));
+
+          mb.addGrid(12, 11, (u, v) => {
+            const s = (u - 0.5) * 2.0; // -1..1 across petal width
+
+            // Broad heart/obovate petal envelope
+            const wEnv = Math.sin(Math.pow(v, 0.62) * Math.PI * 0.90) * (0.58 + 0.42 * v);
+            const petalAng = theta + twistOffset + s * arcScale * 0.5 * (0.44 + 0.56 * wEnv);
+
+            // Signature Hybrid Tea pointed crest (ref 1000447058.jpg) + natural asymmetric wave
+            const centerCrest = Math.pow(Math.max(0.0, 1.0 - Math.abs(s)), 1.65);
+            const sideFold = Math.pow(Math.abs(s), 1.8);
+            const ruffle = Math.sin(s * Math.PI * 1.45 + p * 1.1 + seed) * 0.014 * Math.pow(v, 2.1) * frac;
+
+            // Inner swirl leans *inward* at top to form tightly spiraled center
+            const innerCupIn = -Math.pow(v, 1.8) * (isBud ? 0.045 : 0.038) * Math.pow(1.0 - frac, 1.6);
+
+            // Lower rounded bulbous urn belly peaking around v = 0.34
+            const belly = Math.sin(Math.min(1.0, v / 0.72) * Math.PI) * bellyStrength * (0.86 + 0.14 * (1.0 - s * s));
+            // Subtle waist pinch right beneath the curled lip (~v = 0.60)
+            const pinch = -Math.exp(-Math.pow((v - 0.60) / 0.16, 2.0)) * (0.024 + 0.046 * frac);
+            // Slightly curled outer edges (top lip breaks outward with crisp central point)
+            const lipPhase = Math.max(0.0, (v - 0.55) / 0.45);
+            const flareOut = Math.pow(lipPhase, 1.58) * flareStrength * (0.55 + 0.55 * centerCrest - 0.12 * sideFold);
+            // Gentle outward step so each whorl clears the layer inside it
+            const leanOut = Math.pow(v, 1.12) * (isBud ? 0.028 : 0.038 + 0.095 * frac);
+            // Slight spiral tuck so overlapping petal edges don't z-fight
+            const tuck = s * 0.016 * (0.35 + 0.65 * (1.0 - frac)) * (0.4 + 0.6 * v);
+
+            const r = Math.max(0.016, rBase + leanOut + belly + pinch + flareOut + innerCupIn + tuck);
+
+            // Vertical height: curled downward at outer lip, slight triangular rise at crest
+            const lipDrop = -Math.pow(lipPhase, 2.02) * dropStrength * (0.42 + 0.58 * centerCrest);
+            const crownStep = -0.056 * Math.pow(frac, 1.12) * v;
+            const y = yBase + (v * height * hJitter) + crownStep + lipDrop + ruffle + centerCrest * 0.030 * Math.pow(v, 2.2);
+
+            const px = Math.cos(petalAng) * r;
+            const pz = Math.sin(petalAng) * r;
+
+            // High-contrast velvety shading: deep dark AO in the base crease & inner spiral,
+            // luminous rim highlight along the curled top edge so layers never blur together!
+            const creaseAO = Math.pow(Math.max(0.0, Math.min(1.0, (v - 0.04) / 0.84)), 0.72);
+            const depthShade = 0.50 + 0.50 * Math.pow(frac, 0.55);
+            const deepShadow = [cDeep[0] * 0.44, cDeep[1] * 0.38, cDeep[2] * 0.44];
+
+            let c = mix3(deepShadow, cDeep, creaseAO * depthShade);
+            c = mix3(c, cMid, Math.min(1.0, Math.pow(v, 0.90) * (0.38 + 0.62 * frac)));
+            // Bright crisp top edge & curled outer lip highlight
+            const edgeCrisp = Math.pow(lipPhase, 1.15) * (0.42 + 0.48 * frac) + Math.pow(v, 4.2) * 0.22;
+            c = mix3(c, cRim, Math.min(1.0, edgeCrisp));
+
+            return {
+              p: [px, y, pz],
+              c,
+              m: 0.0,
+              prog: Math.min(1.0, frac * 0.76 + v * 0.24),
+            };
+          });
+
+          // Collect a few outer-lip coordinates for tiny glistening dewdrops
+          if (!isBud && (p === nPetals - 2 || p === nPetals - 5 || p === nPetals - 8)) {
+            const dS = (p % 2 === 0 ? 0.36 : -0.32);
+            const dV = 0.82;
+            const dAng = theta + twistOffset + dS * arcScale * 0.42;
+            const dR = rBase + 0.13 + bellyStrength * 0.35 + flareStrength * 0.52;
+            const dY = yBase + height * hJitter * dV - 0.032 - 0.055 * Math.pow(frac, 1.12) * dV;
+            dewAnchors.push({
+              pos: [Math.cos(dAng) * dR, dY, Math.sin(dAng) * dR],
+              rad: 0.020 + (p % 3) * 0.005,
+              prog: Math.min(1.0, frac * 0.76 + 0.22),
+            });
+          }
+        }
+
+        // Tiny glossy dewdrops resting on outer velvety petals (m: 5.0)
+        for (const d of dewAnchors) {
+          mb.addGrid(8, 6, (u, v) => {
+            const th = u * Math.PI * 2.0;
+            const ph = v * Math.PI * 0.65;
+            const r = d.rad * Math.sin(ph);
+            const yOff = d.rad * 0.72 * Math.cos(ph);
+            return {
+              p: [d.pos[0] + Math.cos(th) * r, d.pos[1] + yOff, d.pos[2] + Math.sin(th) * r],
+              c: [0.92, 0.96, 1.0],
+              m: 5.0,
+              prog: d.prog,
+            };
+          });
+        }
+
+        // Swollen green rose receptacle (hip/cup) underneath where the stem attaches (ref 1000447060.jpg)
+        mb.addGrid(16, 7, (u, v) => {
+          const ang = u * Math.PI * 2.0;
+          const r = 0.042 + Math.sin(v * Math.PI * 0.88) * (isBud ? 0.095 : 0.112);
+          const y = -0.35 + v * 0.16;
+          return {
+            p: [Math.cos(ang) * r, y, Math.sin(ang) * r],
+            c: mix3([0.14, 0.32, 0.14], [0.27, 0.50, 0.22], v),
+            m: 1.0,
+            prog: v * 0.14,
+          };
+        });
+
+        // 5 long slender pointed green sepals hugging UP along the bulbous urn base (ref 1000447064.jpg!)
+        for (let k = 0; k < 5; k++) {
+          const ang = (k / 5.0) * Math.PI * 2.0 + 0.22 + (jRand(k + 91) - 0.5) * 0.12;
+          const ca = Math.cos(ang), sa = Math.sin(ang);
+          mb.addGrid(4, 9, (u, v) => {
+            const s = (u - 0.5) * 2.0;
+            const r = (isBud ? 0.076 : 0.094)
+              + Math.sin(v * Math.PI * 0.65) * (isBud ? 0.125 : 0.195)
+              + Math.pow(v, 2.3) * (isBud ? 0.09 : 0.17);
+            const w = Math.sin((1.0 - v) * Math.PI * 0.5) * (isBud ? 0.078 : 0.092);
+            const y = -0.26 + Math.pow(v, 0.90) * (isBud ? 0.56 : 0.49);
+            const cSepal = mix3([0.13, 0.29, 0.13], [0.30, 0.54, 0.24], v * 0.85);
+            return {
+              p: [ca * r - sa * (s * w), y, sa * r + ca * (s * w)],
+              c: mix3(cSepal, [0.42, 0.34, 0.18], Math.pow(v, 4.0) * 0.38),
+              m: 1.0,
+              prog: 0.08 + v * 0.28,
+            };
+          });
+        }
+        return mb.upload();
+      }
+
+      // ---- 2) Exact Botanical Daisy (wide grooved ray petals w/ notched tips + prominent wide golden dome from references!) ----
+      function buildDaisyMesh(cBase, cMid, cTip) {
+        const mb = new MeshBuilder();
+        // Prominent wide flattened-dome golden-yellow center disc (~34% of flower radius, matches photos!)
+        mb.addGrid(24, 12, (u, v) => {
+          const theta = u * Math.PI * 2;
+          const phi = v * Math.PI * 0.56;
+          const r = 0.36 * Math.sin(phi);
+          const y = 0.17 * Math.cos(phi) - 0.02;
+          // Rich stippled pollen texture mimicking real daisy florets
+          const bump = 1.0 + 0.05 * Math.sin(theta * 22 + phi * 18) * Math.sin(phi);
+          const cCenter = mix3([0.72, 0.44, 0.06], [0.98, 0.78, 0.14], Math.pow(Math.cos(phi), 0.55));
+          const cEdge = mix3(cCenter, [0.58, 0.34, 0.04], Math.pow(v, 3.2) * 0.55);
+          return { p: [Math.cos(theta)*r*bump, y*bump, Math.sin(theta)*r*bump], c: cEdge, m: 4.0, prog: v * 0.28 };
+        });
+
+        // Two slightly staggered tiers of broad, softly fluted/grooved ray petals with tiny notched rounded tips
+        const tiers = [
+          { n: 18, off: 0.0, len: 0.78, w: 0.135, droop: 0.12, yOff: 0.01 },
+          { n: 10, off: Math.PI / 18, len: 0.70, w: 0.125, droop: 0.03, yOff: 0.05 },
+        ];
+        for (const tier of tiers) {
+          for (let k = 0; k < tier.n; k++) {
+            const ang = tier.off + (k / tier.n) * Math.PI * 2;
+            const ca = Math.cos(ang), sa = Math.sin(ang);
+            mb.addGrid(6, 7, (u, v) => {
+              const s = (u - 0.5) * 2.0; // -1..1 across petal width
+              // Broad strap-shaped daisy petal widening gently toward rounded notched tip
+              const widthEnv = (0.58 + 0.42 * Math.sin(v * Math.PI * 0.78)) * (1 - 0.16 * Math.pow(v, 3.5));
+              const lx = s * tier.w * widthEnv;
+              // Tiny realistic notch at very tip of each daisy petal (matches 1000447061.jpg!)
+              const tipNotch = v > 0.90 ? Math.exp(-Math.pow(s / 0.28, 2)) * 0.035 * ((v - 0.90) / 0.10) : 0.0;
+              const r = 0.29 + (v * tier.len) - tipNotch;
+              // Realistic longitudinal twin flute grooves down each petal
+              const flute = Math.cos(s * Math.PI * 1.4) * 0.016 * Math.sin(v * Math.PI);
+              const y = tier.yOff + Math.sin(v * Math.PI * 0.75) * 0.06 - v * v * tier.droop + flute;
+              let c = mix3(cBase, cMid, Math.min(1, v * 1.15));
+              c = mix3(c, cTip, Math.pow(v, 1.8) * 0.72);
+              return { p: [ca*r - sa*lx, y, sa*r + ca*lx], c, m: 0.0, prog: 0.22 + v * 0.62 + (k / tier.n) * 0.16 };
+            });
+          }
+        }
+        return mb.upload();
+      }
+
+      // ---- 2b) Botanical Trumpet Lily (6 recurved tepals in 2 whorls + 6 stamens w/ amber anthers) ----
+      function buildLilyMesh(cThroat, cMid, cTip) {
+        const mb = new MeshBuilder();
+        // Slender central pistil
+        mb.addGrid(8, 8, (u, v) => {
+          const a = u * Math.PI * 2.0;
+          const r = 0.018 + (v > 0.85 ? 0.020 * ((v - 0.85) / 0.15) : 0.0);
+          return {
+            p: [Math.cos(a) * r, -0.10 + v * 0.62, Math.sin(a) * r],
+            c: mix3([0.46, 0.64, 0.36], [0.88, 0.82, 0.66], v),
+            m: 1.0,
+            prog: v * 0.25,
+          };
+        });
+
+        // 6 slender stamens radiating out with warm golden-amber pollen anthers
+        for (let k = 0; k < 6; k++) {
+          const ang = (k / 6.0) * Math.PI * 2.0 + 0.26;
+          const ca = Math.cos(ang), sa = Math.sin(ang);
+          mb.addGrid(4, 7, (u, v) => {
+            const a = u * Math.PI * 2.0;
+            const reach = 0.025 + Math.pow(v, 1.35) * 0.26;
+            const y = -0.06 + v * 0.56 - Math.pow(v, 2.6) * 0.06;
+            const rad = 0.008;
+            return {
+              p: [ca * reach + Math.cos(a) * rad, y, sa * reach + Math.sin(a) * rad],
+              c: mix3([0.62, 0.72, 0.44], [0.95, 0.88, 0.78], v),
+              m: 1.0,
+              prog: 0.15 + v * 0.25,
+            };
+          });
+          // Elongated tilted pollen anther cap
+          const tipR = 0.285;
+          const tipY = 0.44;
+          mb.addGrid(6, 4, (u, v) => {
+            const a = u * Math.PI * 2.0;
+            const s = (v - 0.5) * 2.0;
+            const rad = Math.cos(s * Math.PI * 0.48) * 0.022;
+            const lx = ca * tipR - sa * (s * 0.055) + Math.cos(a) * rad;
+            const lz = sa * tipR + ca * (s * 0.055) + Math.sin(a) * rad;
+            const ly = tipY + Math.sin(a) * rad * 0.85;
+            return {
+              p: [lx, ly, lz],
+              c: mix3([0.68, 0.26, 0.10], [0.94, 0.56, 0.18], 0.4 + 0.6 * v),
+              m: 4.0,
+              prog: 0.36 + v * 0.10,
+            };
+          });
+        }
+
+        // 2 alternating whorls of 3 gracefully flared & recurved tepals
+        const whorls = [
+          { n: 3, off: 0.0,         wMax: 0.22, len: 0.84, curl: 0.46, yOff: 0.02 }, // inner broader tepals
+          { n: 3, off: Math.PI / 3, wMax: 0.18, len: 0.88, curl: 0.56, yOff: 0.00 }, // outer slender recurved tepals
+        ];
+        for (const wh of whorls) {
+          for (let k = 0; k < wh.n; k++) {
+            const ang = wh.off + (k / wh.n) * Math.PI * 2.0;
+            const ca = Math.cos(ang), sa = Math.sin(ang);
+            mb.addGrid(10, 12, (u, v) => {
+              const s = (u - 0.5) * 2.0; // -1..1 across petal width
+              // Narrow tubular throat -> lush wide belly -> graceful pointed tip
+              const wEnv = Math.sin(Math.pow(v, 0.72) * Math.PI) * (0.28 + 0.72 * Math.pow(v, 0.45));
+              const lx = s * wh.wMax * wEnv;
+
+              // Trumpet flare outward + dramatic backward curl near the tip
+              const flareR = 0.04 + Math.pow(v, 1.32) * wh.len;
+              const midrib = -Math.pow(1.0 - Math.abs(s), 1.8) * 0.036 * Math.sin(v * Math.PI);
+              const ruffle = Math.sin(v * Math.PI * 3.0 + k * 1.4) * 0.016 * Math.pow(Math.abs(s), 1.5) * Math.pow(v, 1.4);
+              const curlDrop = -Math.pow(Math.max(0.0, (v - 0.52) / 0.48), 1.95) * wh.curl;
+
+              const r = flareR + Math.pow(Math.max(0.0, (v - 0.65) / 0.35), 2.0) * 0.04;
+              const y = wh.yOff - 0.16 + Math.pow(v, 0.84) * 0.68 + curlDrop + midrib + ruffle;
+
+              // Delicate blush/cream gradient from green-gold throat out to soft luminous tip
+              let c = mix3(cThroat, cMid, Math.min(1.0, Math.pow(v, 0.78) * 1.25));
+              c = mix3(c, cTip, Math.pow(v, 1.75) * 0.75);
+              return {
+                p: [ca * r - sa * lx, y, sa * r + ca * lx],
+                c,
+                m: 0.0,
+                prog: 0.12 + v * 0.74 + (k / wh.n) * 0.14,
+              };
+            });
+          }
+        }
+        return mb.upload();
+      }
+
+      // ---- 3) Gracefully Curved S-Bend Stem converging tightly at waist! ----
+      const WAIST_Y = -0.92;
+      function buildCurvedStem(tip, seed, withThorns = false) {
+        const mb = new MeshBuilder();
+        const p0 = [Math.sin(seed * 3.1) * 0.09, WAIST_Y - 0.55, Math.cos(seed * 2.7) * 0.08]; // extends gracefully below waist tie
+        // Graceful S-curve / natural bow outward then curving into bloom
+        const bow = 0.36 + 0.18 * Math.sin(seed * 4.3);
+        const sideX = Math.sin(seed * 5.7) * 0.28;
+        const sideZ = Math.cos(seed * 4.9) * 0.24;
+        const p1 = [tip[0] * 0.18 + sideX, WAIST_Y + 0.25, tip[2] * 0.18 + sideZ];
+        const p2 = [tip[0] * (0.86 + bow * 0.45) - sideX * 0.5, tip[1] - 0.42, tip[2] * (0.86 + bow * 0.45) - sideZ * 0.5];
+        const p3 = [tip[0], tip[1], tip[2]];
+
+        const segs = 20;
+        const curvePts = [];
+        for (let j = 0; j <= segs; j++) curvePts.push(cubicBezier(p0, p1, p2, p3, j / segs));
+
+        mb.addGrid(8, segs, (u, v) => {
+          const idx = Math.min(segs, Math.round(v * segs));
+          const p = curvePts[idx];
+          const pPrev = curvePts[Math.max(0, idx - 1)];
+          const pNext = curvePts[Math.min(segs, idx + 1)];
+          const b = makeBasis(vSub(pNext, pPrev));
+          const a = u * Math.PI * 2;
+          const r = 0.044 * (1 - v * 0.28);
+          const off = vAdd(
+            [b.u[0]*Math.cos(a)*r, b.u[1]*Math.cos(a)*r, b.u[2]*Math.cos(a)*r],
+            [b.v[0]*Math.sin(a)*r, b.v[1]*Math.sin(a)*r, b.v[2]*Math.sin(a)*r]
+          );
+          const c = mix3([0.22, 0.56, 0.12], [0.58, 0.92, 0.24], v);
+          return { p: vAdd(p, off), c, m: 1.0, prog: v };
+        });
+
+        // Subtle curved sharp thorns along rose stems
+        if (withThorns) {
+          const thornFracs = [0.24, 0.42, 0.59, 0.76];
+          for (let ti = 0; ti < thornFracs.length; ti++) {
+            const tv = thornFracs[ti] + Math.sin(seed * 3.7 + ti * 2.1) * 0.03;
+            const idx = Math.max(1, Math.min(segs - 1, Math.round(tv * segs)));
+            const basePt = curvePts[idx];
+            const b = makeBasis(vSub(curvePts[idx + 1], curvePts[idx - 1]));
+            const tAng = ti * 2.35 + seed * 1.4;
+            const dir = vNorm([
+              b.u[0] * Math.cos(tAng) + b.v[0] * Math.sin(tAng),
+              b.u[1] * Math.cos(tAng) + b.v[1] * Math.sin(tAng),
+              b.u[2] * Math.cos(tAng) + b.v[2] * Math.sin(tAng),
+            ]);
+            const side = vNorm(vCross(dir, b.t));
+            const rStem = 0.040 * (1 - tv * 0.28);
+            const tLen = 0.072;
+            mb.addGrid(5, 4, (u, v) => {
+              const ca = Math.cos(u * Math.PI * 2), sa = Math.sin(u * Math.PI * 2);
+              const rad = (1.0 - v) * 0.017;
+              const hookDown = -v * v * 0.022;
+              const reach = rStem * 0.85 + v * tLen;
+              const p = [
+                basePt[0] + dir[0] * reach + b.t[0] * (hookDown + ca * rad) + side[0] * sa * rad,
+                basePt[1] + dir[1] * reach + b.t[1] * (hookDown + ca * rad) + side[1] * sa * rad,
+                basePt[2] + dir[2] * reach + b.t[2] * (hookDown + ca * rad) + side[2] * sa * rad,
+              ];
+              return {
+                p,
+                c: mix3([0.22, 0.36, 0.18], [0.56, 0.24, 0.20], v),
+                m: 1.0,
+                prog: Math.min(1.0, tv + v * 0.04),
+              };
+            });
+          }
+        }
+        return mb.upload();
+      }
+
+      // ---- 4) Graceful Curved Eucalyptus Sprig anchored directly inside the tied waist! ----
+      function buildAnchoredEucalyptus(tip, seed) {
+        const mb = new MeshBuilder();
+        const p0 = [Math.sin(seed * 2.3) * 0.07, WAIST_Y - 0.25, Math.cos(seed * 3.1) * 0.07];
+        const p1 = [tip[0] * 0.25 + Math.sin(seed * 4.1) * 0.22, WAIST_Y + 0.55, tip[2] * 0.25 + Math.cos(seed * 3.9) * 0.18];
+        const p2 = [tip[0] * 0.85, tip[1] - 0.35, tip[2] * 0.85];
+        const p3 = tip;
+
+        const segs = 18;
+        const pts = [];
+        for (let j = 0; j <= segs; j++) pts.push(cubicBezier(p0, p1, p2, p3, j / segs));
+
+        mb.addGrid(6, segs, (u, v) => {
+          const idx = Math.min(segs, Math.round(v * segs));
+          const p = pts[idx];
+          const b = makeBasis(vSub(pts[Math.min(segs, idx + 1)], pts[Math.max(0, idx - 1)]));
+          const a = u * Math.PI * 2;
+          const r = 0.025 * (1 - v * 0.38);
+          return {
+            p: [p[0] + b.u[0]*Math.cos(a)*r + b.v[0]*Math.sin(a)*r, p[1] + b.u[1]*Math.cos(a)*r + b.v[1]*Math.sin(a)*r, p[2] + b.u[2]*Math.cos(a)*r + b.v[2]*Math.sin(a)*r],
+            c: mix3([0.20, 0.54, 0.16], [0.52, 0.86, 0.26], v), m: 1.0, prog: v,
+          };
+        });
+
+        // Paired rounded sage-green leaves emerging organically along upper 60% of the curved branch
+        for (let i = 0; i < 6; i++) {
+          const tv = 0.42 + i * 0.095;
+          const idx = Math.min(segs - 1, Math.floor(tv * segs));
+          const base = pts[idx];
+          const b = makeBasis(vSub(pts[idx + 1], pts[Math.max(0, idx - 1)]));
+          const sz = 0.23 - i * 0.018;
+          for (const side of [-1, 1]) {
+            mb.addGrid(5, 5, (u, v) => {
+              const s = (u - 0.5) * 2;
+              const w = Math.sin(v * Math.PI) ** 0.7 * sz * 0.72;
+              const along = b.t;
+              const out = b.u;
+              const lx = side * (0.03 + v * sz * 1.25);
+              const ly = s * w;
+              const lz = -Math.sin(v * Math.PI) * 0.03;
+              const p = [
+                base[0] + out[0]*lx + b.v[0]*ly + along[0]*(v*0.09 + lz),
+                base[1] + out[1]*lx + b.v[1]*ly + along[1]*(v*0.09 + lz),
+                base[2] + out[2]*lx + b.v[2]*ly + along[2]*(v*0.09 + lz),
+              ];
+              return { p, c: mix3([0.24, 0.58, 0.18], [0.62, 0.92, 0.34], 0.35 + v * 0.45), m: 1.0, prog: Math.min(1, tv + v * 0.09) };
+            });
+          }
+        }
+        return mb.upload();
+      }
+
+      // ---- 5) True 360° Curved Conical Korean Florist Wrap (zero flat floating boards, sealed from ALL angles!) ----
+      function buildWrappingPaperMesh() {
+        const mb = new MeshBuilder();
+        const pinkDeep = [0.82, 0.52, 0.64];
+        const pinkMid  = [0.96, 0.74, 0.84];
+        const pinkHi   = [1.00, 0.90, 0.95];
+        const whiteBase = [0.80, 0.77, 0.79];
+        const whiteTop  = [0.96, 0.94, 0.96];
+
+        // Helper: continuous curved wrapping arc hugging the bouquet cylinder at waist & flaring smoothly outward
+        function addCurvedArc(cfg) {
+          const {
+            aStart, aEnd,     // angular span wrapped around the bouquet (radians)
+            rWaist, rTopBase, // tight radius at waist vs flared upper rim
+            yOffset,          // vertical offset relative to WAIST_Y
+            heightFn,         // height(u) creating asymmetric peaks/wings
+            flareFn,          // extra outward curl(u, v)
+            pleatCount, pleatAmp,
+            cBase, cTop, cEdge,
+            mat, progStart, progSpan,
+            downward = false, // true for lower skirt cone below waist
+          } = cfg;
+
+          const nu = 36, nv = 16;
+          mb.addGrid(nu, nv, (u, v) => {
+            const a = mix(aStart, aEnd, u);
+            const h = heightFn(u);
+            const pleat = Math.sin(u * Math.PI * pleatCount) * pleatAmp * (0.20 + 0.80 * v);
+            const flare = flareFn ? flareFn(u, v) : 0.0;
+            const r = mix(rWaist, rTopBase, Math.pow(v, 0.88)) + pleat + flare;
+            const y = downward
+              ? (WAIST_Y + yOffset - v * h)
+              : (WAIST_Y + yOffset + v * h);
+
+            const creaseShade = 0.5 + 0.5 * Math.sin(u * Math.PI * pleatCount);
+            let c = mix3(cBase, cTop, Math.pow(v, 0.75) * 0.65 + creaseShade * 0.35);
+            c = mix3(c, cEdge, Math.pow(v, 3.8) * 0.32);
+
+            return {
+              p: [Math.cos(a) * r, y, Math.sin(a) * r * 0.90],
+              c, m: mat,
+              prog: progStart + (u * 0.72 + v * 0.28) * progSpan,
+            };
+          });
+        }
+
+        // LAYER A: Full 360° Inner White Crinkled Tissue Collar (wraps completely behind & around flowers)
+        addCurvedArc({
+          aStart: 0, aEnd: Math.PI * 2,
+          rWaist: 0.42, rTopBase: 1.48, yOffset: 0.02,
+          heightFn: (u) => {
+            const a = u * Math.PI * 2;
+            const back = Math.max(0, -Math.sin(a)) * 0.78;
+            const side = Math.pow(Math.abs(Math.cos(a)), 1.5) * 0.48;
+            const front = Math.max(0, Math.sin(a)) * -0.44;
+            return 1.92 + back + side + front + Math.sin(a * 5.0) * 0.08;
+          },
+          flareFn: (u, v) => Math.sin(v * Math.PI * 0.85) * 0.08,
+          pleatCount: 16, pleatAmp: 0.09,
+          cBase: whiteBase, cTop: whiteTop, cEdge: [1.0, 0.99, 1.0],
+          mat: 2.0, progStart: 0.00, progSpan: 0.24,
+        });
+
+        // LAYER B: Main 360° Outer Blush-Pink Sculpted Korean Cone (tight waist, tall asymmetric back peaks, wide flared wings!)
+        addCurvedArc({
+          aStart: 0, aEnd: Math.PI * 2,
+          rWaist: 0.45, rTopBase: 1.72, yOffset: -0.02,
+          heightFn: (u) => {
+            const a = u * Math.PI * 2;
+            // Iconic asymmetric peaks matching reference photo:
+            // Tall left back peak (-2.2 rad) & even taller right back peak (-1.15 rad)
+            const leftPeak  = Math.exp(-Math.pow(((a + Math.PI * 2) % (Math.PI * 2) - 4.05) / 0.55, 2)) * 1.18;
+            const rightPeak = Math.exp(-Math.pow(((a + Math.PI * 2) % (Math.PI * 2) - 5.10) / 0.52, 2)) * 1.42;
+            const backFill  = Math.max(0, -Math.sin(a)) * 0.55;
+            const wingSides = Math.pow(Math.abs(Math.cos(a)), 1.4) * 0.42;
+            const frontDip  = Math.max(0, Math.sin(a)) * 0.58;
+            return 1.78 + leftPeak + rightPeak + backFill + wingSides - frontDip;
+          },
+          flareFn: (u, v) => {
+            const a = u * Math.PI * 2;
+            // Graceful butterfly outward flare on left & right sides
+            return Math.pow(Math.abs(Math.cos(a)), 1.6) * Math.pow(v, 1.5) * 0.36;
+          },
+          pleatCount: 14, pleatAmp: 0.14,
+          cBase: pinkDeep, cTop: pinkMid, cEdge: pinkHi,
+          mat: 2.0, progStart: 0.22, progSpan: 0.38,
+        });
+
+        // LAYER C: Outer Overlapping Front-Left & Front-Right Blush-Pink Folded Cuff Wings (tucked snugly around waist!)
+        addCurvedArc({
+          aStart: 0.42, aEnd: 2.65, // wraps curved across entire front-left to front-right!
+          rWaist: 0.47, rTopBase: 1.88, yOffset: -0.02,
+          heightFn: (u) => 1.18 + Math.pow(Math.abs(u - 0.5) * 2.0, 1.3) * 0.72,
+          flareFn: (u, v) => Math.pow(v, 1.4) * (0.28 + 0.18 * Math.abs(u - 0.5) * 2.0),
+          pleatCount: 6, pleatAmp: 0.11,
+          cBase: pinkDeep, cTop: pinkMid, cEdge: pinkHi,
+          mat: 2.0, progStart: 0.54, progSpan: 0.22,
+        });
+
+        // LAYER D: Full 360° Sealed Lower Flared Pleated Skirt below the ribbon waist!
+        addCurvedArc({
+          aStart: 0, aEnd: Math.PI * 2,
+          rWaist: 0.43, rTopBase: 1.08, yOffset: 0.01,
+          heightFn: (u) => {
+            const a = u * Math.PI * 2;
+            // Angled asymmetric front hem matching photo
+            const pointFront = Math.exp(-Math.pow((Math.sin(a) - 0.92) / 0.42, 2)) * 0.26;
+            return 1.36 + pointFront + Math.sin(a * 4.0) * 0.08;
+          },
+          flareFn: (u, v) => Math.pow(v, 1.3) * 0.10,
+          pleatCount: 12, pleatAmp: 0.11,
+          cBase: pinkDeep, cTop: pinkMid, cEdge: pinkHi,
+          mat: 2.0, progStart: 0.72, progSpan: 0.28,
+          downward: true,
+        });
+
+        return mb.upload();
+      }
+
+      // ---- 6) Real 3D Folded Satin Ribbon Bow (hugs OUTSIDE paper waist & skirt, true hollow loops!) ----
+      function buildRibbonBowMesh() {
+        const mb = new MeshBuilder();
+        const cShadow = [0.68, 0.54, 0.57];
+        const cDark   = [0.82, 0.69, 0.71];
+        const cMid    = [0.96, 0.88, 0.89];
+        const cHi     = [1.00, 0.97, 0.97];
+
+        // 1) 360° Ribbon Waist Band hugging cleanly OUTSIDE all paper pleats (no clipping from any angle!)
+        const zScale = 0.92;
+        mb.addGrid(44, 8, (u, v) => {
+          const a = u * Math.PI * 2;
+          const t = (v - 0.5) * 2.0; // -1..1 across band height
+          // Follow slightly outside the paper pleats so it wraps tightly with zero penetration
+          const pleatClear = Math.max(0.0, Math.sin(u * Math.PI * 14.0)) * 0.028;
+          const flareTopBot = Math.pow(Math.abs(t), 1.8) * 0.020;
+          const r = 0.525 + pleatClear + flareTopBot + Math.cos(t * Math.PI * 0.5) * 0.022;
+          const foldShade = 0.5 + 0.5 * Math.cos(t * Math.PI * 0.5);
+          return {
+            p: [Math.cos(a) * r, WAIST_Y + t * 0.072, Math.sin(a) * r * zScale],
+            c: mix3(cDark, cHi, 0.35 + foldShade * 0.55),
+            m: 3.0,
+            prog: u * 0.32,
+          };
+        });
+
+        // 2) Pinched 3D Central Satin Knot sitting cleanly in front of the waist band
+        const knotZ = 0.525 * zScale + 0.055; // ~0.538
+        mb.addGrid(20, 12, (u, v) => {
+          const a = u * Math.PI * 2;
+          const t = (v - 0.5) * 2.0; // vertical along knot
+          const pinch = 0.86 + 0.14 * Math.sin(Math.abs(t) * Math.PI * 0.5);
+          const rx = 0.095 * pinch;
+          const rz = 0.072 * (1.0 - 0.18 * t * t);
+          const gather = Math.sin(a * 3.0) * 0.008;
+          const px = Math.cos(a) * rx;
+          const py = WAIST_Y + t * 0.095;
+          const pz = knotZ + Math.sin(a) * (rz + gather);
+          // Rich shading: brighter front ridge, deeper side creases
+          const frontGlow = Math.max(0.0, Math.sin(a));
+          return {
+            p: [px, py, pz],
+            c: mix3(cShadow, cHi, 0.25 + frontGlow * 0.72),
+            m: 3.0,
+            prog: 0.30 + v * 0.10,
+          };
+        });
+
+        // 3) True 3D Folded Closed Ribbon Loops (full 0..2π teardrop arch with hollow interior!)
+        for (const side of [-1, 1]) {
+          // Centerline of a plump, drooping real satin bow loop
+          const loopPath = (u) => {
+            const th = u * Math.PI * 2.0;
+            // Start pinched at knot -> swing forward & outward -> arch nicely -> return behind into knot
+            const reach = Math.sin(th * 0.5); // 0 at knot, 1 at outer tip, 0 at knot
+            const frontBack = Math.cos(th);   // +1 on front face, -1 on back face
+            const px = side * (0.045 + Math.pow(reach, 0.82) * 0.54);
+            const py = WAIST_Y + 0.02 + Math.sin(th) * 0.105 * (0.35 + 0.65 * reach) - Math.pow(reach, 1.8) * 0.075;
+            const pz = knotZ + 0.01 + reach * 0.115 + frontBack * (0.045 + reach * 0.075);
+            return [px, py, pz];
+          };
+
+          const nu = 32, nv = 10;
+          mb.addGrid(nu, nv, (u, v) => {
+            const th = u * Math.PI * 2.0;
+            const s = (v - 0.5) * 2.0; // ribbon width coordinate -1..1
+            const p0 = loopPath(u);
+            const p1 = loopPath((u + 0.01) % 1.0);
+            const tang = vNorm(vSub(p1, p0));
+            const reach = Math.sin(th * 0.5);
+
+            // Ribbon pinches narrow inside knot and fans generously across the arch!
+            const halfW = 0.036 + Math.pow(reach, 0.72) * 0.105;
+            // Slight natural cup curve across ribbon width so it catches silky highlights
+            const cup = (1.0 - s * s) * 0.024 * reach;
+            const widthDir = vNorm([0.0, 1.0, -0.18 * Math.cos(th)]);
+            const outDir = vNorm(vCross(tang, widthDir));
+
+            const p = [
+              p0[0] + widthDir[0] * (s * halfW) + outDir[0] * cup,
+              p0[1] + widthDir[1] * (s * halfW) + outDir[1] * cup,
+              p0[2] + widthDir[2] * (s * halfW) + outDir[2] * cup,
+            ];
+
+            // Realistic satin shading: inner back cavity is softly shadowed, outer curved face gleams bright
+            const isOuterFace = Math.cos(th) * 0.5 + 0.5;
+            const archLift = Math.sin(u * Math.PI) * 0.35;
+            let c = mix3(cShadow, cMid, 0.28 + isOuterFace * 0.55 + archLift * 0.20);
+            c = mix3(c, cHi, Math.pow(isOuterFace, 2.0) * (1.0 - Math.abs(s) * 0.45) * 0.58);
+            return {
+              p, c, m: 3.0,
+              prog: 0.38 + u * 0.28,
+            };
+          });
+
+          // 4) Flowing Satin Ribbon Tails draped OUTSIDE the flared lower skirt with notched swallowtail tips!
+          mb.addGrid(10, 26, (u, v) => {
+            const s = (u - 0.5) * 2.0;
+            const halfW = 0.056 + v * 0.026;
+            // V-notch swallowtail cut at very bottom edge
+            const notch = v > 0.88 ? Math.max(0.0, 1.0 - Math.abs(s)) * 0.14 * ((v - 0.88) / 0.12) : 0.0;
+            const tLen = v * 1.48 - notch;
+
+            // Track OUTSIDE the actual lower skirt cone (rWaist=0.43 -> rTopBase=1.08, height~1.62)
+            const skirtFrac = Math.min(1.0, tLen / 1.50);
+            const skirtR = mix(0.47, 1.15, Math.pow(skirtFrac, 0.86)) + Math.pow(skirtFrac, 1.3) * 0.10;
+            const ang = Math.PI * 0.5 + side * (0.14 + skirtFrac * 0.26) + Math.sin(v * 3.6 + side) * 0.05;
+            const clearZ = 0.095 + Math.sin(v * Math.PI * 0.75) * 0.06;
+
+            const cx = Math.cos(ang) * (skirtR + clearZ);
+            const cz = Math.sin(ang) * (skirtR + clearZ) * zScale;
+            const cy = WAIST_Y - 0.04 - tLen;
+
+            // Gentle ribbon twist & silky wave across width
+            const tx = Math.cos(ang - Math.PI * 0.5);
+            const tz = Math.sin(ang - Math.PI * 0.5);
+            const waveZ = Math.sin(s * Math.PI) * 0.014 + Math.cos(v * 5.0 + side) * 0.018;
+
+            return {
+              p: [cx + tx * (s * halfW), cy, cz + tz * (s * halfW) + waveZ],
+              c: mix3(cDark, cHi, 0.36 + 0.44 * Math.cos(v * 4.5) + 0.18 * (1.0 - Math.abs(s))),
+              m: 3.0,
+              prog: 0.64 + v * 0.36,
+            };
+          });
+        }
+        return mb.upload();
+      }
+
+      // ---- Assets: White mixed with Soft Pink (per user request!) ----
+      const roseBlush  = buildRoseMesh([0.86, 0.26, 0.50], [1.00, 0.52, 0.74], [1.00, 0.86, 0.94], "half", 1.7); // vivid joyful pink rose
+      const roseVelvet = buildRoseMesh([0.74, 0.12, 0.36], [0.98, 0.34, 0.60], [1.00, 0.72, 0.86], "half", 3.4); // rich bright magenta-rose
+      const roseCream  = buildRoseMesh([0.84, 0.76, 0.80], [0.98, 0.95, 0.97], [1.00, 1.00, 1.00], "half", 5.1); // crisp pearl white rose
+      const roseBud    = buildRoseMesh([0.80, 0.18, 0.42], [1.00, 0.42, 0.66], [1.00, 0.80, 0.90], "bud",  7.3); // bright pink rosebud
+      const daisyPink  = buildDaisyMesh([0.92, 0.36, 0.62], [1.00, 0.64, 0.82], [1.00, 0.90, 0.96]); // lively pink daisy
+      const daisySoft  = buildDaisyMesh([0.88, 0.86, 0.88], [0.99, 0.98, 0.99], [1.00, 1.00, 1.00]); // crisp white daisy w/ yellow center
+      const lilyCream  = buildLilyMesh([0.74, 0.90, 0.44], [0.98, 0.96, 0.97], [1.00, 1.00, 1.00]); // crisp white lily w/ lime throat
+      const lilyBlush  = buildLilyMesh([0.92, 0.34, 0.56], [1.00, 0.54, 0.74], [1.00, 0.88, 0.94]); // vivid ASCII-lilies hot pink lily
+      const paperMesh  = buildWrappingPaperMesh();
+      const bowMesh    = buildRibbonBowMesh();
+
+
+      const FLOWERS = [
+        { mesh: roseBlush,  pos: [0.00, 1.06, 0.56],  rx: 0.72, ry: 0.00,  s: 0.64 },
+        { mesh: daisyPink,  pos: [-0.64, 1.02, 0.50], rx: 0.80, ry: -0.58, s: 0.56 },
+        { mesh: roseVelvet, pos: [0.66, 0.98, 0.46],  rx: 0.82, ry: 0.58,  s: 0.60 },
+        { mesh: daisySoft,  pos: [0.04, 0.62, 0.84],  rx: 1.08, ry: 0.04,  s: 0.54 },
+        { mesh: roseCream,  pos: [-0.48, 0.64, 0.74], rx: 1.04, ry: -0.44, s: 0.56 },
+        { mesh: roseBlush,  pos: [0.52, 0.64, 0.72],  rx: 1.02, ry: 0.48,  s: 0.56 },
+        { mesh: roseVelvet, pos: [-0.98, 0.94, 0.02], rx: 0.75, ry: -1.35, s: 0.58 },
+        { mesh: daisyPink,  pos: [0.98, 0.92, -0.02], rx: 0.75, ry: 1.35,  s: 0.54 },
+        { mesh: daisySoft,  pos: [-0.58, 1.38, 0.14], rx: 0.42, ry: -0.68, s: 0.52 },
+        { mesh: roseCream,  pos: [0.60, 1.36, 0.12],  rx: 0.42, ry: 0.68,  s: 0.58 },
+        { mesh: roseCream,  pos: [0.00, 1.56, -0.04], rx: 0.10, ry: 0.00,  s: 0.62 },
+        { mesh: daisyPink,  pos: [-0.50, 1.22, -0.54], rx: -0.52, ry: -0.65, s: 0.54 },
+        { mesh: roseBlush,  pos: [0.48, 1.22, -0.56], rx: -0.52, ry: 0.65,  s: 0.58 },
+        { mesh: roseVelvet, pos: [0.00, 0.96, -0.76], rx: -0.82, ry: 0.00,  s: 0.60 },
+        { mesh: roseBud,    pos: [-0.82, 1.50, 0.02], rx: 0.34,  ry: -0.92, s: 0.50 },
+        { mesh: roseBud,    pos: [0.84,  1.44, 0.04], rx: 0.36,  ry: 0.88,  s: 0.48 },
+        // Accent Lilies framing the upper & side silhouette for tall graceful depth
+        { mesh: lilyCream,  pos: [-0.36, 1.66, -0.34], rx: 0.26, ry: -0.45, s: 0.58 },
+        { mesh: lilyBlush,  pos: [0.42,  1.62, -0.32], rx: 0.28, ry: 0.48,  s: 0.56 },
+        { mesh: lilyCream,  pos: [0.98,  1.24, 0.34],  rx: 0.54, ry: 0.96,  s: 0.48 },
+        // Tiny filler daisies tucked between blooms for airy texture & sparkle
+        { mesh: daisySoft,  pos: [-0.30, 1.24, 0.58],  rx: 0.62, ry: -0.28, s: 0.28 },
+        { mesh: daisyPink,  pos: [0.34,  1.22, 0.56],  rx: 0.64, ry: 0.30,  s: 0.26 },
+        { mesh: daisySoft,  pos: [-0.82, 0.78, 0.44],  rx: 0.88, ry: -0.78, s: 0.30 },
+        { mesh: daisyPink,  pos: [0.80,  0.76, 0.44],  rx: 0.90, ry: 0.74,  s: 0.28 },
+        { mesh: daisySoft,  pos: [-0.26, 0.48, 0.84],  rx: 1.12, ry: -0.22, s: 0.26 },
+        { mesh: daisySoft,  pos: [0.28,  0.46, 0.82],  rx: 1.14, ry: 0.24,  s: 0.26 },
+        // Gap-filling inner ring & side-cushion blooms for plush full silhouette
+        { mesh: roseBlush,  pos: [-0.32, 1.48, -0.02], rx: 0.26, ry: -0.34, s: 0.46 },
+        { mesh: roseCream,  pos: [0.34,  1.46, 0.00],  rx: 0.26, ry: 0.36,  s: 0.46 },
+        { mesh: daisyPink,  pos: [-0.74, 1.24, -0.28], rx: 0.18, ry: -1.08, s: 0.34 },
+        { mesh: daisySoft,  pos: [0.76,  1.22, -0.26], rx: 0.18, ry: 1.06,  s: 0.34 },
+        { mesh: roseCream,  pos: [-0.02, 1.32, -0.44], rx: -0.36, ry: 0.02, s: 0.48 },
+        { mesh: daisyPink,  pos: [-0.94, 0.68, 0.26],  rx: 0.92, ry: -1.12, s: 0.34 },
+        { mesh: daisySoft,  pos: [0.92,  0.66, 0.28],  rx: 0.94, ry: 1.08,  s: 0.34 },
+        { mesh: roseBlush,  pos: [-0.62, 0.56, 0.62],  rx: 1.10, ry: -0.62, s: 0.40 },
+        { mesh: roseCream,  pos: [0.64,  0.54, 0.60],  rx: 1.12, ry: 0.64,  s: 0.40 },
+        // Extra dense floral core & perimeter blooms (zero green blob, pure flowers!)
+        { mesh: roseCream,  pos: [-0.22, 0.96, 0.34],  rx: 0.68, ry: -0.22, s: 0.48 },
+        { mesh: roseBlush,  pos: [0.24,  0.94, 0.32],  rx: 0.70, ry: 0.24,  s: 0.48 },
+        { mesh: roseVelvet, pos: [0.00,  0.86, 0.10],  rx: 0.52, ry: 0.00,  s: 0.52 },
+        { mesh: roseBlush,  pos: [-0.52, 0.98, -0.06], rx: 0.44, ry: -0.72, s: 0.48 },
+        { mesh: roseCream,  pos: [0.54,  0.96, -0.08], rx: 0.44, ry: 0.72,  s: 0.48 },
+        { mesh: daisySoft,  pos: [-0.18, 1.46, 0.26],  rx: 0.36, ry: -0.24, s: 0.34 },
+        { mesh: daisyPink,  pos: [0.22,  1.44, 0.24],  rx: 0.36, ry: 0.26,  s: 0.34 },
+        { mesh: roseVelvet, pos: [-0.46, 0.88, -0.44], rx: -0.46, ry: -0.62, s: 0.48 },
+        { mesh: roseCream,  pos: [0.46,  0.86, -0.44], rx: -0.46, ry: 0.62,  s: 0.48 },
+        { mesh: daisySoft,  pos: [-0.88, 0.94, -0.28], rx: 0.56, ry: -1.32, s: 0.36 },
+        { mesh: daisyPink,  pos: [0.88,  0.92, -0.28], rx: 0.56, ry: 1.32,  s: 0.36 },
+        { mesh: roseBlush,  pos: [0.00,  1.24, -0.72], rx: -0.74, ry: 0.00,  s: 0.46 },
+        { mesh: daisySoft,  pos: [-0.34, 1.12, -0.68], rx: -0.68, ry: -0.42, s: 0.30 },
+        { mesh: daisyPink,  pos: [0.34,  1.12, -0.68], rx: -0.68, ry: 0.42,  s: 0.30 },
+      ];
+
+      const ROSE_SET = new Set([roseBlush, roseVelvet, roseCream, roseBud]);
+      const FLOWER_STEMS = FLOWERS.map((fl, i) => buildCurvedStem(fl.pos, i + 1.2, ROSE_SET.has(fl.mesh)));
+
+      const EUC_TIPS = [
+        [-1.18, 1.56, -0.28],
+        [1.18,  1.52, -0.26],
+        [-0.48, 1.94, -0.58],
+        [0.52,  1.92, -0.54],
+        [-1.24, 1.06, 0.24],
+        [1.24,  1.04, 0.22],
+      ];
+      const EUC_SPRIGS = EUC_TIPS.map((tip, i) => buildAnchoredEucalyptus(tip, i + 3.7));
+
+      function bindAndDraw(mesh, modelMat, reveal) {
+        gl.uniformMatrix4fv(uModel, false, modelMat);
+        gl.uniform1f(uReveal, reveal);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, mesh.pos);
+        gl.enableVertexAttribArray(locPos);
+        gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, mesh.norm);
+        gl.enableVertexAttribArray(locNorm);
+        gl.vertexAttribPointer(locNorm, 3, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, mesh.col);
+        gl.enableVertexAttribArray(locCol);
+        gl.vertexAttribPointer(locCol, 3, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, mesh.mat);
+        gl.enableVertexAttribArray(locMat);
+        gl.vertexAttribPointer(locMat, 1, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, mesh.prog);
+        gl.enableVertexAttribArray(locProg);
+        gl.vertexAttribPointer(locProg, 1, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.idx);
+        gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
+      }
+
+      // ---- ASCII Overlay ----
+      const RAMP = ".,:;oO0@#";
+      const A_COLS = 88;
+      const A_ROWS = 98;
+      let pixelBuf = new Uint8Array(4);
+
+      function renderAsciiOverlay(W, H, t) {
+        actx.clearRect(0, 0, W, H);
+        const gw = glCanvas.width, gh = glCanvas.height;
+        if (pixelBuf.length !== gw * gh * 4) pixelBuf = new Uint8Array(gw * gh * 4);
+        gl.readPixels(0, 0, gw, gh, gl.RGBA, gl.UNSIGNED_BYTE, pixelBuf);
+
+        const cellW = W / A_COLS;
+        const cellH = H / A_ROWS;
+        const fontSize = Math.max(4.6, cellH * 1.16);
+        actx.font = `700 ${fontSize.toFixed(1)}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+        actx.textAlign = "center";
+        actx.textBaseline = "middle";
+
+        for (let k = 0; k < 16; k++) {
+          const sx = ((Math.sin(k * 91.7) * 0.5 + 0.5) * 0.92 + 0.04) * W;
+          const sy = ((Math.cos(k * 47.3) * 0.5 + 0.5) * 0.88 + 0.04) * H;
+          const tw = 0.25 + 0.75 * (0.5 + 0.5 * Math.sin(t * 2.1 + k * 1.7));
+          const sz = k % 3 === 0 ? 5 : 3;
+          actx.strokeStyle = `rgba(255,232,240,${(tw * 0.50).toFixed(2)})`;
+          actx.lineWidth = 1;
+          actx.beginPath();
+          actx.moveTo(sx - sz, sy); actx.lineTo(sx + sz, sy);
+          actx.moveTo(sx, sy - sz); actx.lineTo(sx, sy + sz);
+          actx.stroke();
+        }
+
+        for (let r = 0; r < A_ROWS; r++) {
+          const py = Math.min(gh - 1, Math.floor(((A_ROWS - 1 - r) + 0.5) * gh / A_ROWS));
+          for (let c = 0; c < A_COLS; c++) {
+            const px = Math.min(gw - 1, Math.floor((c + 0.5) * gw / A_COLS));
+            const idx = (py * gw + px) * 4;
+            if (pixelBuf[idx + 3] < 32) continue;
+            const rr = pixelBuf[idx], gg = pixelBuf[idx + 1], bb = pixelBuf[idx + 2];
+            const lum = (0.299 * rr + 0.587 * gg + 0.114 * bb) / 255;
+            if (lum < 0.045) continue;
+            const boosted = Math.min(0.98, Math.pow(lum, 0.78) * 1.12);
+            const ch = RAMP[Math.min(RAMP.length - 1, Math.floor(boosted * (RAMP.length - 1)))];
+            const lift = (v) => Math.min(255, Math.round(Math.pow(v / 255, 0.80) * 255 * 1.16));
+            const rL = lift(rr), gL = lift(gg), bL = lift(bb);
+            const avg = (rL + gL + bL) / 3;
+            const sat = 1.46;
+            const rF = Math.max(0, Math.min(255, Math.round(avg + (rL - avg) * sat)));
+            const gF = Math.max(0, Math.min(255, Math.round(avg + (gL - avg) * sat)));
+            const bF = Math.max(0, Math.min(255, Math.round(avg + (bL - avg) * sat)));
+            actx.fillStyle = `rgb(${rF},${gF},${bF})`;
+            actx.fillText(ch, (c + 0.5) * cellW, (r + 0.5) * cellH);
+          }
+        }
+      }
+
+      // ---- Typewriter & Controls ----
+      let startTime = performance.now();
+      let userYaw = 0, userPitch = 0;
+      let dragging = false, lastX = 0, lastY = 0;
+      let lineIdx = 0, charIdx = 0, lastType = 0;
+
+      function esc(s) {
+        return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      }
+
+
+      const clamp01 = (x) => Math.max(0, Math.min(1, x));
+      const easeInOutCubic = (x) => {
+        const t = clamp01(x);
+        return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      };
+      const easeInOutQuint = (x) => {
+        const t = clamp01(x);
+        return t < 0.5 ? 16 * t * t * t * t * t : 1 - Math.pow(-2 * t + 2, 5) / 2;
+      };
+      const easeOutCubic = (x) => 1 - Math.pow(1 - clamp01(x), 3);
+
+      // Smooth damped camera state for ultra-fluid motion
+      let camDistS = 4.9, camPitchS = 0.08, camTargetYS = -0.36, camYawS = 0;
+      let userYawTarget = 0, userPitchTarget = 0;
+      let lastFrameNow = performance.now();
+
+      let cssW = 360, cssH = 486;
+      function resize() {
+        const rect = tapArea.getBoundingClientRect();
+        cssW = Math.max(240, rect.width);
+        cssH = Math.max(300, rect.height);
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const glScale = Math.min(dpr, 1.5);
+        glCanvas.width = Math.round(cssW * glScale);
+        glCanvas.height = Math.round(cssH * glScale);
+        gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+
+        asciiCanvas.width = Math.round(cssW * dpr);
+        asciiCanvas.height = Math.round(cssH * dpr);
+        actx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+
+      function replay() {
+        startTime = performance.now();
+        lineIdx = 0; charIdx = 0; lastType = 0; camDistS = 4.9; camPitchS = 0.08; camTargetYS = -0.36;
+      }
+      replayBtn.addEventListener("click", (e) => { e.stopPropagation(); replay(); });
+
+
+
+
+      window.addEventListener("resize", resize);
+      resize();
+
+      gl.enable(gl.DEPTH_TEST);
+      gl.clearColor(0, 0, 0, 0);
+
+      function frame(now) {
+        const t = (now - startTime) * 0.001;
+
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+        // ---- Ultra-Smooth Camera Tracking + Gentle ±45° Left-Right Sway ----
+        const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameNow) * 0.001));
+        lastFrameNow = now;
+        const damp = 1.0 - Math.exp(-3.4 * dt);
+
+        const p1 = easeInOutQuint((t - 0.8) / 3.6);
+        const p2 = easeInOutQuint((t - 5.0) / 3.0);
+
+        const goalDist = mix(mix(4.9, 6.8, p1), 9.6, p2);
+        const goalPitch = mix(mix(0.08, 0.32, p1), 0.25, p2) + userPitch;
+        const goalTargetY = mix(mix(-0.36, 0.54, p1), 0.18, p2);
+
+        // Slow, graceful ±45° yaw sway (left -> right -> left smoothly)
+        const swayAmp = Math.PI / 4; // 45 degrees
+        const autoYaw = Math.sin(t * 0.38) * swayAmp;
+        const goalYaw = userYaw + autoYaw;
+
+        camDistS = mix(camDistS, goalDist, damp);
+        camPitchS = mix(camPitchS, Math.max(-0.5, Math.min(1.1, goalPitch)), damp);
+        camTargetYS = mix(camTargetYS, goalTargetY, damp);
+        camYawS = mix(camYawS, goalYaw, damp);
+
+        const camPos = [
+          Math.sin(camYawS) * Math.cos(camPitchS) * camDistS,
+          Math.sin(camPitchS) * camDistS + camTargetYS,
+          Math.cos(camYawS) * Math.cos(camPitchS) * camDistS,
+        ];
+        const aspect = glCanvas.width / glCanvas.height;
+        const proj = mat4Perspective(0.58, aspect, 0.1, 40.0);
+        const view = mat4LookAt(camPos, [0, camTargetYS, 0], [0, 1, 0]);
+
+        gl.uniformMatrix4fv(uProj, false, proj);
+        gl.uniformMatrix4fv(uView, false, view);
+        gl.uniform3fv(uCamPos, camPos);
+        gl.uniform3fv(uLight1, [-3.8, 5.8, 4.6]);
+        gl.uniform3fv(uLight2, [4.0, 2.0, -3.2]);
+
+        // 1) Anchored curved eucalyptus branches grow smoothly upward from waist
+        EUC_SPRIGS.forEach((mesh, i) => {
+          const rev = easeOutCubic((t - (0.25 + i * 0.12)) / 1.35);
+          if (rev <= 0.005) return;
+          bindAndDraw(mesh, MAT_ID, rev);
+        });
+
+        // 2) Stage 1: ALL bright green stems fan upward together -> Stage 2: ALL flowers bloom in waves!
+        FLOWERS.forEach((fl, i) => {
+          const stemStart = 0.10 + (i % 7) * 0.06;
+          const stemRev = easeOutCubic((t - stemStart) / 1.45);
+          if (stemRev > 0.005) {
+            bindAndDraw(FLOWER_STEMS[i], MAT_ID, stemRev);
+          }
+
+          const bloomStart = 1.95 + (i % 10) * 0.16;
+          const bloomRev = easeOutCubic((t - bloomStart) / 1.25);
+          if (bloomRev > 0.005) {
+            const m = mat4FromTRS(fl.pos[0], fl.pos[1], fl.pos[2], fl.rx, fl.ry, 0, fl.s, fl.s, fl.s);
+            bindAndDraw(fl.mesh, m, bloomRev);
+          }
+        });
+
+        // 3) Pleated Blush-Pink Wrapping Paper physically builds upward from waist (NOT scaled!)
+        const paperRev = easeInOutCubic((t - 5.6) / 2.6);
+        if (paperRev > 0.005) {
+          bindAndDraw(paperMesh, MAT_ID, paperRev);
+        }
+
+        // 4) Satin Champagne-Pink Ribbon winds around waist -> loops draw out -> tails drape down!
+        const bowRev = easeInOutCubic((t - 7.8) / 1.7);
+        if (bowRev > 0.005) {
+          bindAndDraw(bowMesh, MAT_ID, bowRev);
+        }
+
+        if (mode === "ascii") {
+          renderAsciiOverlay(cssW, cssH, t);
+        }
+
+        requestAnimationFrame(frame);
+      }
+
+      requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>
